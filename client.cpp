@@ -93,12 +93,7 @@ bool recvAll(int sock, char *buf, size_t n)
     // recv() can return fewer bytes than asked for, so keep calling it until exactly n bytes are read.
     // Return false if the connection closes or fails before n bytes arrive.
 }
-bool sendAll(int sock, const char *buf, size_t n)
-{
-    
-    // send() can send fewer bytes than asked for, so keep calling it until all n bytes are sent.
-    // Use the flag MSG_NOSIGNAL. Return false if the connection fails.
-}
+
 
 int connectToHost(const char *host, int port)
 {
@@ -184,10 +179,10 @@ Snapshot *readSnapshotAt(TdbgReader &r, int32_t step)
     {
         return nullptr;
     }
-    FILE *fl=fopen(path,"rb");
+    FILE *fl=fopen(TDBG_FILE,"rb");
     if(!fl)
     {
-        return false;
+        return nullptr;
     }
     fseek(fl,0, SEEK_END);
     Snapshot* s=new Snapshot;

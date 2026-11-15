@@ -1,5 +1,6 @@
 #pragma once
 #include <string>
+#include<vector>
 #include <cstdint>
 
 // Helper.h should contain the structs, functions, constants, etc. that are used more than one time in the project. For example, the structs that are used in both server and client, the constants that are used in all three files. 
@@ -48,12 +49,51 @@ struct TTDBHeader
 
 //checksum
 
-uint32_t checksum_upd(uint32_t sum, const char * buf,size_t n)
+uint32_t checksum_upd(uint32_t sum, const char* buf,size_t n)
 {
     for(size_t i=0;i<n;i++)
     {
       unsigned char a=buf[i];
-      sum=sum*31+b;
+      sum=sum*31+a;
     }
     return sum;
+}
+//sendAll
+
+bool sendAll(int sock, const char *buf, size_t n)
+{
+    size_t s=0;
+    while(s<n)
+    {
+        ssize_t connection=send(sock,buf+s,n-s,MSG_NOSIGNAL);
+        if(connection<=0)
+        {
+            return false;
+        }
+        return true;
+    }
+    // send() can send fewer bytes than asked for, so keep calling it until all n bytes are sent.
+    // Use the flag MSG_NOSIGNAL. Return false if the connection fails.
+}
+
+bool sendMessage(int sock, uint8_t stat, const char* data, size_t n)
+{
+    std::vector <char> txt;
+    txt.push_back(stat);
+    for(size_t i=0;i<n;i++)
+    {
+        txt.push_back(data[i]);
+    }
+    uint32_t s=checksum_upd(0,txt.data(),txt.size());
+    char *sumBytes=(char*)&s;
+    for(int i=0;i<4;i++)
+    {
+        txt.push_back(sumBytes[i]);
+    }
+    if(!sendAll(sock,txt.data(),txt.size()))
+    {
+        return false;
+    }
+    shutdown(sock, SHUT_WR);
+    return true;
 }

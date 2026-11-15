@@ -35,18 +35,20 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include "helper.h"
+#include <cstring>
+#include <ctime>
 using namespace std;
 
 
 // ---- Constants ----
 const char *SERVER_PATH = "./server";      // the program we start when the server is down
-const int IO_BUFFER_SIZE = 64 * 1024;      // fixed buffer for moving bytes
+//const int IO_BUFFER_SIZE = 64 * 1024;      // fixed buffer for moving bytes
 const int LISTEN_BACKLOG = 16;             // connections the OS holds until accept() takes them
 const int MAX_PENDING_CLIENTS = 8;         // clients allowed to wait in our queue. More than this get "server busy".
 const int STARTUP_MAX_ATTEMPTS = 50;       // after starting the server, how many times we try to connect
 const int STARTUP_POLL_INTERVAL_MS = 100;  // wait between those tries (50 x 100 ms = 5 seconds in total)
 int lbPort = 5000;
-string serverHost = "127.0.0.0";
+string serverHost = "127.0.0.1";
 int serverPort = 5001;
 
 
@@ -123,9 +125,9 @@ struct ClientInfo
 // The queue is used by two threads, so every use of it must be inside queueMutex.
 Queue<ClientInfo> pendingClients;
 mutex queueMutex;
-sig_atomic_t flag = 1;
+volatile sig_atomic_t flag = 1;
 
-
+/*
 // ---- Basic socket helpers ----
 bool sendAll(int sock, const char *buf, size_t n) 
 {
@@ -142,21 +144,62 @@ bool sendAll(int sock, const char *buf, size_t n)
     // Reply format: [status: 1 byte][sending_material][checksum: 4 bytes].
     // send() may send fewer bytes than asked for, so keep calling it until all n bytes are sent.
     
-}
+}*/
 bool sendError(int sock, const string &message)
 {
+    return sendMessage(sock,1,message.c_str(),message.size());
     // Reply format: [status: 1 byte][payload until close][checksum: 4 bytes].
     // For an error: send one byte with value 1, then the message text. 
 }
 int createListenSocket(int port)
 { 
+    int a=socket(AF_INET,SOCK_STREAM|SOCK_CLOEXEC,0);
+    if(a<0)
+    {
+        perror("socket");
+        exit(1);
+    }
+    const int uno=1;
+    setsockopt(a,SOL_SOCKET,SO_REUSEADDR,&uno,sizeof(uno));
     // Create a TCP socket with SOCK_CLOEXEC(flag).
     // set SO_REUSEADDR so we can restart the load balancer right away.
     // bind() to the port on any address, then listen(LISTEN_BACKLOG).
+    sockaddr_in address;
+    memset(&address,0,sizeof(address));
+    address.sin_family=AF_INET;
+    address.sin_addr.s_addr=htonl(INADDR_ANY);
+    address.sin_port=htons(port);
+    if (bind(a,(sockaddr*)&address,sizeof(address))<0)
+    {
+        perror("bind");
+        exit(1);
+    }
+    if (listen(a, LISTEN_BACKLOG)<0)
+    {
+        perror("listen");
+        exit(1);
+    }
+    return a;
     // If bind or listen fails, print the error and exit, because without this socket we cannot work.
 }
 int connectToServer(const char *host, int port)
 {
+    int a=socket(AF_INET,SOCK_STREAM|SOCK_CLOEXEC,0);
+    if(a<0)
+    {
+        return -1;
+    }
+    sockaddr_in address;
+    memset(&address,0,sizeof(address));
+    inet_pton(AF_INET,host,&address.sin_addr);
+    address.sin_family=AF_INET;
+    address.sin_port=htons(port);
+    if(connect(a, (sockaddr *)&address, sizeof(address))==0)
+    {
+        return a;
+    }
+    close(a);
+    return -1;
     // Create a TCP socket (SOCK_CLOEXEC) and connect it to host:port.
     // Return the socket, or -1 if the connection fails 
 }
@@ -168,6 +211,12 @@ int connectToServer(const char *host, int port)
 
 bool startServer(int port)
 {
+    string command=string(SERVER_PATH)+" "+to_string(port)+" &";
+    if(system(command.c_str()))
+    {
+        return false;
+    }
+    return true;
     // Build the command text: SERVER_PATH + " " + port as text + "&"
     //   Example: "./server 5001 &"
     // Call system() with it.
@@ -175,6 +224,25 @@ bool startServer(int port)
 }
 int connectToServerWithWakeup()
 {
+    int jiraab= connectToServer(serverHost.c_str(), serverPort);
+    if(jiraab>=0)
+    {
+        return jiraab;
+    }
+    if(!startServer(serverPort))
+    {
+        return -1;
+    }
+    for (int i=0;i<STARTUP_MAX_ATTEMPTS;i++)
+    {
+        usleep(STARTUP_POLL_INTERVAL_MS*1000);
+        jiraab=connectToServer(serverHost.c_str(), serverPort);
+        if (jiraab>=0)
+        {
+            return jiraab;
+        }
+        return -1;
+    }
     // 1. Try connectToServer(). If it works, return that socket. The server is alive.
     // 2. Otherwise call startServer(). If it fails, return -1.
     // 3. Try connectToServer() up to STARTUP_MAX_ATTEMPTS times 
