@@ -15,6 +15,11 @@
 #include <fstream>
 #include <unistd.h>
 #include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <sys/time.h>
+#include <cstring>
+#include <cstdlib>
 #include <cstdint>
 #include <cstdio>
 #include "helper.h"
@@ -140,6 +145,16 @@ public:
         head=nullptr;
         tail=nullptr;
         stepCount=0;
+    }
+    ~Timeline()
+    {
+        while(head!=nullptr)
+        {
+            TimelineNode* t=head;
+            head=head->next;
+            delete t->data;
+            delete t;
+        }
     }
     void record(Snapshot *s)
     {
@@ -350,6 +365,11 @@ int64_t resolveProgram(const char *sourcePath, const char *resolveBinPath)
         int64_t position=ftell(fout);
         if(word=="func")
         {
+            if(funcCount>=MAX_FUNCS)
+            {
+                fclose(fout);
+                return -1;
+            }
             funcArray[funcCount].funcName=secondWord(aaaa);
             funcArray[funcCount].byteOffsetInResolveBin=position;
             funcCount++;
@@ -357,6 +377,11 @@ int64_t resolveProgram(const char *sourcePath, const char *resolveBinPath)
         }
         else if(word=="call")
         {
+            if(patchCount>=MAX_PATCHES)
+            {
+                fclose(fout);
+                return -1;
+            }
             patches[patchCount].targetFuncName=secondWord(aaaa);
             patches[patchCount].byteOffsetOfOffsetField=position;
             patchCount++;
@@ -708,22 +733,152 @@ void writeTdbg(Timeline &timeline, const char *tdbgPath)
     // after timeline add the index array i the file
     // update the header
 }
-// main section
-int32_t main()
+void send_err(int sock, const string &msg)
 {
-
-    if (!validateProgram("source.bin"))
+    sendMessage(sock,STATUS_ERROR,msg.c_str(),msg.size());
+}
+bool receive_source(int sock, const char *path, string &err)
+{
+    FILE *fl=fopen(path,"wb");
+    if(!fl)
     {
-        cout<<"Error!"<<endl;
+        err="server could not save the source file";
+        return false;
+    }
+    TrailerChecker tc;
+    char in[IO_BUFFER_SIZE];
+    char out[IO_BUFFER_SIZE+CHECKSUM_SIZE];
+    bool gotStatus=false;
+    bool tooBig=false;
+    uint64_t total=0;
+    ssize_t n;
+    while((n=recv(sock,in,IO_BUFFER_SIZE,0))>0)
+    {
+        size_t r=tc.feed(in,n,out);
+        size_t start=0;
+        if(!gotStatus && r>0)
+        {
+            gotStatus=true;
+            start=1;
+        }
+        total=total+(r-start);
+        if(total>MAX_SOURCE_BYTES)
+        {
+            tooBig=true;
+        }
+        if(!tooBig)
+        {
+            fwrite(out+start,1,r-start,fl);
+        }
+    }
+    fclose(fl);
+    if(n<0)
+    {
+        err="upload timed out";
+        return false;
+    }
+    if(tooBig)
+    {
+        err="source file is too big";
+        return false;
+    }
+    if(!gotStatus || !tc.verify())
+    {
+        err="upload checksum mismatch";
+        return false;
+    }
+    return true;
+}
+void handle_client(int sock)
+{
+    string err;
+    if(!receive_source(sock,"source.bin",err))
+    {
+        send_err(sock,err);
+        return;
+    }
+    if(!validateProgram("source.bin"))
+    {
+        send_err(sock,"invalid program: every func needs one func_end and funcs cant be nested");
+        return;
+    }
+    int64_t mainOffset=resolveProgram("source.bin","resolve.bin");
+    if(mainOffset==-1)
+    {
+        send_err(sock,"no main function or call to an undefined function");
+        return;
+    }
+    check=false;
+    Timeline timeline;
+    executeProgram("resolve.bin",mainOffset,timeline);
+    if(check)
+    {
+        send_err(sock,"runtime error: division by zero, wrong number of arguments or stack too deep");
+        return;
+    }
+    remove("session.tdbg");
+    writeTdbg(timeline,"session.tdbg");
+    FILE *t=fopen("session.tdbg","rb");
+    if(!t)
+    {
+        send_err(sock,"server could not write the .tdbg file");
+        return;
+    }
+    fclose(t);
+    if(!send_file(sock,STATUS_OK,"session.tdbg"))
+    {
+        cout<<"could not send the reply"<<endl;
+    }
+}
+// main section
+int32_t main(int argc, char *argv[])
+{
+    int port=5001;
+    if(argc>=2)
+    {
+        port=atoi(argv[1]);
+    }
+    int a=socket(AF_INET,SOCK_STREAM|SOCK_CLOEXEC,0);
+    if(a<0)
+    {
+        perror("socket");
         return 1;
     }
-
-    int64_t mainOffset = resolveProgram("source.bin", "resolve.bin");
-
-    Timeline timeline;
-    executeProgram("resolve.bin", mainOffset, timeline);
-
-    writeTdbg(timeline, "session.tdbg");
-
+    const int uno=1;
+    setsockopt(a,SOL_SOCKET,SO_REUSEADDR,&uno,sizeof(uno));
+    sockaddr_in address;
+    memset(&address,0,sizeof(address));
+    address.sin_family=AF_INET;
+    address.sin_addr.s_addr=htonl(INADDR_ANY);
+    address.sin_port=htons(port);
+    if(bind(a,(sockaddr*)&address,sizeof(address))<0)
+    {
+        perror("bind");
+        close(a);
+        return 1;
+    }
+    if(listen(a,16)<0)
+    {
+        perror("listen");
+        close(a);
+        return 1;
+    }
+    cout<<"server running on port "<<port<<endl;
+    while(true)
+    {
+        int c=accept(a,nullptr,nullptr);
+        if(c<0)
+        {
+            perror("accept");
+            continue;
+        }
+        timeval t;
+        t.tv_sec=SOCKET_TIMEOUT_SEC;
+        t.tv_usec=0;
+        setsockopt(c,SOL_SOCKET,SO_RCVTIMEO,&t,sizeof(t));
+        handle_client(c);
+        close(c);
+    }
+    close(a);
     return 0;
 }
