@@ -22,6 +22,9 @@
 #include <signal.h>
 #include <vector>
 #include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <sys/time.h>
 #include <sstream>
 #include "helper.h"
 using namespace std;
@@ -30,8 +33,11 @@ using namespace std;
 const char *PROGRAM_NAME = "ttdb";
 const char *PROMPT = "ttdb> ";
 const char *TDBG_FILE = "ttdb_last.tdbg"; // where the downloaded .tdbg is saved
+const char *DOWNLOAD_FILE="ttdb_download.tdbg";
 const int MAX_JUMP = 1000000000;          // biggest n accepted by jmp
-string LB_HOST = "127.0.0.0";
+const int TIMEOUT_SEC=30;
+const int MAX_NAME_LEN=65536;
+string LB_HOST = "127.0.0.1";
 int LB_PORT = 5000;
 
 /*
@@ -72,7 +78,7 @@ struct TTDBHeader
 // ---- Structs only the client needs ----
 struct TdbgReader
 {
-    ssize_t file_index;
+    FILE *fl;
     TTDBHeader header;
     vector<int64_t> index;
 };
@@ -91,22 +97,134 @@ struct DebugSession
 
 int connectToHost(const char *host, int port)
 {
+    int a=socket(AF_INET,SOCK_STREAM,0);
+    if(a<0)
+    {
+        return -1;
+    }
+    sockaddr_in address;
+    memset(&address,0,sizeof(address));
+    address.sin_family=AF_INET;
+    address.sin_port=htons(port);
+    if(inet_pton(AF_INET,host,&address.sin_addr)!=1)
+    {
+        close(a);
+        return -1;
+    }
+    if(connect(a,(sockaddr*)&address,sizeof(address))<0)
+    {
+        close(a);
+        return -1;
+    }
+    return a;
     // Create a TCP socket and connect it to host:port.
     // Return the socket, or -1 if the connection fails.
 }
 bool uploadSource(int sock, const char *sourcePath)
 {
+    return send_file(sock,STATUS_OK,sourcePath);
     // have to do checksum and then send
     // When the file is finished, call shutdown(sock, SHUT_WR). This is how the server knows the string is complete.
     // Return false if the file cannot be opened or any send fails.
 }
 bool receiveResponse(int sock, const char *outTdbgPath, string &outError)
 {
+    FILE *fl=nullptr;
+    TrailerChecker tc;
+    char in[IO_BUFFER_SIZE];
+    char out[IO_BUFFER_SIZE+CHECKSUM_SIZE];
+    int status=-1;
+    string errText;
+    ssize_t n;
+    while((n=recv(sock,in,IO_BUFFER_SIZE,0))>0)
+    {
+        size_t r=tc.feed(in,n,out);
+        size_t start=0;
+        if(status==-1 && r>0)
+        {
+            status=(unsigned char)out[0];
+            start=1;
+            if(status==STATUS_OK)
+            {
+                fl=fopen(outTdbgPath,"wb");
+                if(!fl)
+                {
+                    outError="could not save the .tdbg file";
+                    return false;
+                }
+            }
+        }
+        if(status==STATUS_OK)
+        {
+            fwrite(out+start,1,r-start,fl);
+        }
+        else
+        {
+            errText.append(out+start,r-start);
+        }
+    }
+    if(fl)
+    {
+        fclose(fl);
+    }
+    if(n<0)
+    {
+        if(fl)
+        {
+            remove(outTdbgPath);
+        }
+        outError="no reply from the load balancer";
+        return false;
+    }
+    if(status==-1)
+    {
+        outError="connection closed without a reply";
+        return false;
+    }
+    if(!tc.verify())
+    {
+        if(fl)
+        {
+            remove(outTdbgPath);
+        }
+        outError="checksum mismatch, response corrupted";
+        return false;
+    }
+    if(status!=STATUS_OK)
+    {
+        outError=errText;
+        return false;
+    }
+    return true;
     // Reply on the wire: [status][payload][CRC-32]. The CRC covers the status byte too.
     // Feed every received byte (status included) to a TrailerChecker.
     // Status 1: collect the payload into outError. Status 0: write the payload to the file.
     // At the end call verify(). If it fails, delete the file, set outError to
     // "checksum mismatch, response corrupted" and return false.
+}
+bool requestDebugFile(const string &sourcePath, const char *outTdbgPath, string &outError)
+{
+    FILE *t=fopen(sourcePath.c_str(),"rb");
+    if(!t)
+    {
+        outError="cannot open "+sourcePath;
+        return false;
+    }
+    fclose(t);
+    int sock=connectToHost(LB_HOST.c_str(),LB_PORT);
+    if(sock<0)
+    {
+        outError="cannot connect to the load balancer";
+        return false;
+    }
+    timeval tv;
+    tv.tv_sec=TIMEOUT_SEC;
+    tv.tv_usec=0;
+    setsockopt(sock,SOL_SOCKET,SO_RCVTIMEO,&tv,sizeof(tv));
+    uploadSource(sock,sourcePath.c_str());
+    bool ok=receiveResponse(sock,outTdbgPath,outError);
+    close(sock);
+    return ok;
 }
 
 // =============================================================================================
@@ -146,6 +264,11 @@ bool openTdbg(const char *path, TdbgReader &r)
         return false;
     }
     // r ki validity
+    if(head.stepCount==0 || head.indexOffset<20 || head.indexOffset+8*(int64_t)head.stepCount>size)
+    {
+        fclose(fl);
+        return false;
+    }
     vector<int64_t> idddd(head.stepCount);
     fseek(fl,head.indexOffset,SEEK_SET);
     if(fread(idddd.data(),8,head.stepCount,fl)!= size_t(head.stepCount))
@@ -153,35 +276,121 @@ bool openTdbg(const char *path, TdbgReader &r)
     fclose(fl);
     return false;
 }
+    for(int i=0;i<head.stepCount;i++)
+    {
+        if(idddd[i]<20 || idddd[i]>=head.indexOffset)
+        {
+            fclose(fl);
+            return false;
+        }
+    }
 r.header=head;
 r.index=idddd;
-fclose(fl);
+r.fl=fl;
 return true;
-} 
+}
 void closeTdbg(TdbgReader &r)
 {
+    if(r.fl)
+    {
+        fclose(r.fl);
+    }
+    r.fl=nullptr;
     r.index.clear();
     r.header.stepCount=0;
     r.header.indexOffset=0;
-    r.file_index=-1;
     // Free r.index and close the file.
+}
+bool read_string(FILE *fl, string &out)
+{
+    int32_t len;
+    if(fread(&len,4,1,fl)!=1)
+    {
+        return false;
+    }
+    if(len<0 || len>MAX_NAME_LEN)
+    {
+        return false;
+    }
+    out.resize(len);
+    if(len>0 && fread(&out[0],1,len,fl)!=(size_t)len)
+    {
+        return false;
+    }
+    return true;
+}
+bool read_var(FILE *fl, Variable &v)
+{
+    if(!read_string(fl,v.name))
+    {
+        return false;
+    }
+    if(fread(&v.value,4,1,fl)!=1)
+    {
+        return false;
+    }
+    return true;
+}
+bool read_frame(FILE *fl, Frame &f)
+{
+    if(!read_string(fl,f.func_name))
+    {
+        return false;
+    }
+    if(fread(&f.argc,4,1,fl)!=1 || f.argc<0 || f.argc>MAX_VARS_PER_FRAME)
+    {
+        return false;
+    }
+    for(int i=0;i<f.argc;i++)
+    {
+        if(!read_var(fl,f.argv[i]))
+        {
+            return false;
+        }
+    }
+    if(fread(&f.returnLine,4,1,fl)!=1)
+    {
+        return false;
+    }
+    if(fread(&f.localCount,4,1,fl)!=1 || f.localCount<0 || f.localCount>MAX_VARS_PER_FRAME)
+    {
+        return false;
+    }
+    for(int i=0;i<f.localCount;i++)
+    {
+        if(!read_var(fl,f.locals[i]))
+        {
+            return false;
+        }
+    }
+    return true;
 }
 Snapshot *readSnapshotAt(TdbgReader &r, int32_t step)
 {
     // step no.
-    if(step<0)
+    if(r.fl==nullptr || step<0 || step>=r.header.stepCount)
     {
         return nullptr;
     }
-    FILE *fl=fopen(TDBG_FILE,"rb");
-    if(!fl)
+    if(fseek(r.fl,r.index[step],SEEK_SET)!=0)
     {
         return nullptr;
     }
-    fseek(fl,0, SEEK_END);
     Snapshot* s=new Snapshot;
-    //aaaaaaaaaaaaaaaaa
-    //come back to this later
+    if(fread(&s->stackDepth,4,1,r.fl)!=1 || s->stackDepth<0 || s->stackDepth>MAX_STACK_DEPTH)
+    {
+        delete s;
+        return nullptr;
+    }
+    for(int i=0;i<s->stackDepth;i++)
+    {
+        if(!read_frame(r.fl,s->callStack[i]))
+        {
+            delete s;
+            return nullptr;
+        }
+    }
+    return s;
 }
 
 // =============================================================================================
@@ -193,7 +402,7 @@ void initSession(DebugSession &s)
 {
    s.active_flag=0;
    s.currentStep=0;
-   s.reader.file_index=-1;
+   s.reader.fl=nullptr;
    s.reader.index.clear();
    s.reader.header.stepCount=0;
 }
@@ -240,7 +449,7 @@ bool moveBy(DebugSession &s, int32_t delta)
         cout<<"No session"<<endl;
         return false;
     }
-    int res=s.currentStep+delta;
+    int64_t res=s.currentStep+delta;
     if(res>=s.reader.header.stepCount)
     {
         cout<<"at last step"<<endl;
@@ -265,25 +474,36 @@ bool cmdStart(DebugSession &s, const string &sourcePath)
     // 1. requestDebugFile with host and port, saving to TDBG_FILE.
     // 2. If it fails, print the error text and return false. Keep the old session as it was.
     string error;
-    //if(requestDebugFile(sourcePath,error))
-    //{
+    if(!requestDebugFile(sourcePath,DOWNLOAD_FILE,error))
+    {
         cout<<error<<endl;
         return false;
-    //}
+    }
     // 3. Open the new file with openTdbg into a NEW local TdbgReader.
     TdbgReader n;
-    n.file_index=-1;
-    if(!openTdbg(TDBG_FILE,n))
+    n.fl=nullptr;
+    if(!openTdbg(DOWNLOAD_FILE,n))
     {
+        remove(DOWNLOAD_FILE);
         cout<<"server sent a damaged .tdbg file"<<endl;
         return false;
     }
+    Snapshot *first=readSnapshotAt(n,0);
+    if(first==nullptr)
+    {
+        closeTdbg(n);
+        remove(DOWNLOAD_FILE);
+        cout<<"server sent a damaged .tdbg file"<<endl;
+        return false;
+    }
+    delete first;
     //    If that fails, print "server sent a damaged .tdbg file", keep the old session, return false.
     // 4. Only now close the old reader (if s.active), then put the new reader into s,
     if(s.active_flag)
     {
         closeTdbg(s.reader);
     }
+    rename(DOWNLOAD_FILE,TDBG_FILE);
     s.reader=n;
     //    set s.currentStep = 0 and s.active = true.
     s.currentStep = 0;
@@ -355,6 +575,27 @@ void printHelp()
 // PART F: THE INFINITE LOOP
 // =============================================================================================
 
+bool to_number(const string &w, int &n)
+{
+    if(w.empty() || w.size()>10)
+    {
+        return false;
+    }
+    for(size_t i=0;i<w.size();i++)
+    {
+        if(w[i]<'0' || w[i]>'9')
+        {
+            return false;
+        }
+    }
+    long long v=stoll(w);
+    if(v<1 || v>MAX_JUMP)
+    {
+        return false;
+    }
+    n=v;
+    return true;
+}
 bool runCommand(DebugSession &s, const string &line, bool &quitRequested)
 {
     // 1. Split the line into words.
@@ -401,35 +642,23 @@ bool runCommand(DebugSession &s, const string &line, bool &quitRequested)
     //                    then cmdJmpNext or cmdJmpPrv
 
 
-    if(words[0]=="jmp") //wrong: idk how to do it, check again
+    if(words[0]=="jmp" && words.size()==3 && (words[1]=="next" || words[1]=="prv"))
     {
-        if(words.size()==3)
+        int n=0;
+        if(!to_number(words[2],n))
         {
-         return false;
-        }
-        int n=stoi(words[2]);
-        if(n>0)
-        {
-        if(n<1)
-        {
-            cout<<"n should be atleast 1 and it cant be neg or 0"<<endl;
+            cout<<"n should be a number from 1 to "<<MAX_JUMP<<endl;
             return false;
         }
         if(words[1]=="next")
         {
           cmdJmpNext(s,n);
-           return true;
         }
-        else if(words[1]=="prv")
+        else
         {
           cmdJmpPrv(s,n);
-           return true;
         }
-        else{
-            cout<<"Unknown Command"<<endl;
-             return false;
-        }
-    }
+        return true;
     }
     //      help       -> printHelp
     if(words[0]=="help" && words.size()==1)
@@ -446,7 +675,7 @@ bool runCommand(DebugSession &s, const string &line, bool &quitRequested)
          return true;
         }
     }
-    cout<<"Unknown Command"<<endl;
+    cout<<"unknown command"<<endl;
     printHelp();
     return false;
     // 4. For anything else, or a wrong number of words, print "unknown command" and the help text, and return false.
